@@ -1,97 +1,153 @@
-This is a new [**React Native**](https://reactnative.dev) project, bootstrapped using [`@react-native-community/cli`](https://github.com/react-native-community/cli).
+# iOS 26.5 + React Native Fabric — `RCTGetBorderImage` CG-raster OOM
 
-# Getting Started
+A reproducer scaffold for an iOS 26.5 (23F77) regression that crashes React
+Native 0.85.3 + New Architecture (Bridgeless + Fabric) Release builds at
+launch via a runaway CoreGraphics raster cache allocation in
+`RCTGetBorderImage` / `UIGraphicsImageRenderer`.
 
-> **Note**: Make sure you have completed the [Set Up Your Environment](https://reactnative.dev/docs/set-up-your-environment) guide before proceeding.
+Filed at: https://github.com/facebook/react-native/issues/PENDING
 
-## Step 1: Start Metro
+## What this project is — and what it isn't
 
-First, you will need to run **Metro**, the JavaScript build tool for React Native.
+This is the **structural pattern** we believe triggers the bug, isolated into
+a fresh `npx @react-native-community/cli@latest init` project on RN 0.85.3.
 
-To start the Metro dev server, run the following command from the root of your React Native project:
+**This standalone project does not crash on its own on the affected device.**
+We ran two cycles (5 rings + 30 streaks, then 15 rings + 60 streaks + 20
+cards + 3 modals + header chrome). Both booted cleanly on iPhone 17 Pro Max
+running iOS 26.5 (23F77).
 
-```sh
-# Using npm
-npm start
+The crashing production app (a React Native cellular speed test) renders
+essentially the same pattern but inside a much larger mount context:
+`@shopify/react-native-skia` initialized, `react-native-reanimated@4.3.1`
+runtime active, a 4.5 MiB Hermes JS bundle evaluating, AsyncStorage +
+Keychain native calls at startup, multiple authentication/onboarding
+screens already mounted. **In that surrounding VM pressure, the bug
+reliably reproduces 100% of the time.**
 
-# OR using Yarn
-yarn start
+Same source compiled into the same Release binary boots cleanly on iOS
+26.4.1. Only the OS upgrade reproduces.
+
+So this repo is the **most isolated form of the pattern we have**, not a
+self-contained minimal reproducer. We are publishing it as the closest
+shareable artifact while the full diagnosis is filed; if a React Native
+maintainer wants a richer reproducer we can extract a stripped fork of the
+production app.
+
+## The pattern we believe is the trigger
+
+A view tree where 5+ child `<Animated.View>` nodes have all of:
+
+- `borderRadius` (UIView `layer.cornerRadius > 0`)
+- `borderWidth` (UIView `layer.borderWidth > 0`)
+- An animated `transform: [{ scale: Animated.Value.interpolate(...) }]`
+  (JS-driver Animated.Value — `useNativeDriver: false`)
+- An animated `opacity` (same driver)
+
+The crashing production app renders 5 such rings + 30 streaks
+(`borderRadius` + `borderWidth` + native-driver `translateY` + opacity),
+mounted as siblings under a single full-screen background container, inside
+a screen that's also mounting modals + scroll content + cards.
+
+See `App.tsx` in this repo for the structural template.
+
+## Production crash signature
+
+```
+W ... ReactInstance: evaluateJavaScript() with JS bundle
+LLVM ERROR: OOM: error_code(value = 12, ...message = Cannot allocate memory)
+App terminated due to signal 6.
 ```
 
-## Step 2: Build and run your app
+The `LLVM ERROR` is Hermes' embedded `llvh::report_fatal_error` printing
+when its GC cannot allocate — not the LLVM JIT. There is no JavaScript
+exception.
 
-With Metro running, open a new terminal window/pane from the root of your React Native project, and use one of the following commands to build and run your Android or iOS app:
+**Faulting thread (Hermes JS runtime):**
 
-### Android
-
-```sh
-# Using npm
-npm run android
-
-# OR using Yarn
-yarn android
+```
+abort
+hermesvm::hermesFatalErrorHandler
+llvh::report_fatal_error
+GCBase::oom
+HadesGC::OldGen::allocSlow
+HadesGC::youngGenCollection
+Interpreter::interpretFunction
+TimerManager::attachGlobals  (lambda)
 ```
 
-### iOS
+**Main thread (UI / Fabric mounting):**
 
-For iOS, remember to install CocoaPods dependencies (this only needs to be run on first clone or after updating native deps).
-
-The first time you create a new project, run the Ruby bundler to install CocoaPods itself:
-
-```sh
-bundle install
+```
+argb32_mark_constmask
+RIPLayerBltShape
+ripc_Render
+ripc_DrawPath
+CG::DisplayList::executeEntries
+-[UIGraphicsImageRenderer imageWithActions:]
+RCTGetBorderImage
+RCTAddContourEffectToLayer
+-[RCTViewComponentView finalizeUpdates:]
+-[RCTMountingManager performTransaction:]
 ```
 
-Then, and every time you update your native dependencies, run:
+**`vmSummary` line at crash:**
 
-```sh
-bundle exec pod install
+```
+CG raster data        6.9 GB     18,902 regions
 ```
 
-For more information, please visit [CocoaPods Getting Started guide](https://guides.cocoapods.org/using/getting-started.html).
+(Out of ~8.8 GB total VM at the moment of abort. 18,902 raster regions is
+roughly 200–500× what we would expect for the offending view tree.)
 
-```sh
-# Using npm
-npm run ios
+## Bisect
 
-# OR using Yarn
-yarn ios
+5-cycle render bisect on the failing device (each cycle = full Release
+build + uninstall + reinstall + Trust + console launch, ~10 min/cycle):
+
+| Cycle | App state | Result |
+|---|---|---|
+| 1 | 3 always-mounted modals stripped from SpeedTestScreen, body intact | crashes (`std::bad_alloc` — signature changes from `LLVM OOM`) |
+| 2 | + full ScrollView body + post-ScrollView overlays stripped | crashes (`LLVM ERROR: OOM`) |
+| 3 | + theme background + header chrome stripped (only `Animated.View` wrapper) | **boots cleanly** |
+| 4 | Theme background re-enabled, header still stripped | crashes (`std::bad_alloc`) |
+| 5 | Same as cycle 4 but outer `Animated.View` swapped for plain `<View>` | crashes (`std::bad_alloc`) |
+
+Cycle 5 specifically rules out the outer animated wrapper as the trigger.
+The trigger is the background subtree itself — 5 rings + 30 streaks each
+with `borderRadius` + `borderWidth` + animated transform/opacity.
+
+## Workaround
+
+The production app worked around this by rewriting the offending background
+component in [`@shopify/react-native-skia`](https://github.com/Shopify/react-native-skia).
+Skia draws all its content to one GPU surface and never calls
+`RCTGetBorderImage` / `UIGraphicsImageRenderer`. After the rewrite, the
+production app boots cleanly on iOS 26.5.
+
+## Versions
+
+```
+react-native: 0.85.3
+react: 19.2.3
+hermes-engine: 250829098.0.10
+New Architecture: enabled (default for 0.85.3; Bridgeless + Fabric)
+Device: iPhone 17 Pro Max (iPhone18,2)
+Device iOS: 26.5 (23F77) — exact crashing version
+Last-known-good iOS: 26.4.1
+Xcode: 26.x
 ```
 
-If everything is set up correctly, you should see your new app running in the Android Emulator, iOS Simulator, or your connected device.
+## Running this repo
 
-This is one way to run your app — you can also build it directly from Android Studio or Xcode.
+```sh
+npm install
+cd ios && bundle install && bundle exec pod install && cd ..
+npx react-native run-ios --mode Release
+```
 
-## Step 3: Modify your app
-
-Now that you have successfully run the app, let's make changes!
-
-Open `App.tsx` in your text editor of choice and make some changes. When you save, your app will automatically update and reflect these changes — this is powered by [Fast Refresh](https://reactnative.dev/docs/fast-refresh).
-
-When you want to forcefully reload, for example to reset the state of your app, you can perform a full reload:
-
-- **Android**: Press the <kbd>R</kbd> key twice or select **"Reload"** from the **Dev Menu**, accessed via <kbd>Ctrl</kbd> + <kbd>M</kbd> (Windows/Linux) or <kbd>Cmd ⌘</kbd> + <kbd>M</kbd> (macOS).
-- **iOS**: Press <kbd>R</kbd> in iOS Simulator.
-
-## Congratulations! :tada:
-
-You've successfully run and modified your React Native App. :partying_face:
-
-### Now what?
-
-- If you want to add this new React Native code to an existing application, check out the [Integration guide](https://reactnative.dev/docs/integration-with-existing-apps).
-- If you're curious to learn more about React Native, check out the [docs](https://reactnative.dev/docs/getting-started).
-
-# Troubleshooting
-
-If you're having issues getting the above steps to work, see the [Troubleshooting](https://reactnative.dev/docs/troubleshooting) page.
-
-# Learn More
-
-To learn more about React Native, take a look at the following resources:
-
-- [React Native Website](https://reactnative.dev) - learn more about React Native.
-- [Getting Started](https://reactnative.dev/docs/environment-setup) - an **overview** of React Native and how setup your environment.
-- [Learn the Basics](https://reactnative.dev/docs/getting-started) - a **guided tour** of the React Native **basics**.
-- [Blog](https://reactnative.dev/blog) - read the latest official React Native **Blog** posts.
-- [`@facebook/react-native`](https://github.com/facebook/react-native) - the Open Source; GitHub **repository** for React Native.
+The app boots and animates cleanly — this scaffold does not reproduce the
+OOM standalone. To observe the production-scale allocation pattern you need
+the production app's full mount tree (Skia + Reanimated 4 + ~4.5 MiB JS
+bundle + auth/onboarding flow already mounted). We are open to extracting a
+stripped fork of the production app if it would help upstream diagnosis.
