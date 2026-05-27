@@ -5,7 +5,7 @@ Native 0.85.3 + New Architecture (Bridgeless + Fabric) Release builds at
 launch via a runaway CoreGraphics raster cache allocation in
 `RCTGetBorderImage` / `UIGraphicsImageRenderer`.
 
-Filed at: https://github.com/facebook/react-native/issues/PENDING
+Filed at: https://github.com/facebook/react-native/issues/56980
 
 ## What this project is — and what it isn't
 
